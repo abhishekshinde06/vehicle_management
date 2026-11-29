@@ -5,6 +5,11 @@ export async function getVehicles() {
   return response.data;
 }
 
+export async function getPreviousOdometer(vehicleId) {
+  const response = await apiClient.get(`/vehicles/${vehicleId}/previous-odometer`);
+  return response.data;
+}
+
 export async function createVehicle({ vehicle_number, model, initial_odometer }) {
   const payload = {
     vehicle_number: vehicle_number.trim(),

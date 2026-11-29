@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { getVehicles } from '../../api/vehicles';
+import { getPreviousOdometer, getVehicles } from '../../api/vehicles';
 import { getPetrolPumps } from '../../api/petrolPumps';
 import { createFuelEntry, verifyLocation } from '../../api/fuelEntries';
 import { uploadFuelPhoto } from '../../api/photoUpload';
@@ -22,9 +22,14 @@ const PHOTO_SLOTS = [
     instruction: 'Capture the vehicle dashboard showing the current odometer reading.',
   },
   {
+    photoType: 'PUMP_DISPLAY',
+    label: '3. Pump Display',
+    instruction: 'Capture the dispenser display showing the fuel quantity and amount.',
+  },
+  {
     photoType: 'RECEIPT',
-    label: '3. Pump Display or Receipt',
-    instruction: 'Capture the fuel dispenser meter or printed fuel receipt.',
+    label: '4. Fuel Receipt',
+    instruction: 'Capture the printed receipt for this fueling transaction.',
   },
 ];
 
@@ -36,6 +41,9 @@ export default function OperatorDashboardPage() {
 
   const [selectedVehicleId, setSelectedVehicleId] = useState('');
   const [selectedPumpId, setSelectedPumpId] = useState('');
+  const [previousOdometer, setPreviousOdometer] = useState(null);
+  const [previousOdometerLoading, setPreviousOdometerLoading] = useState(false);
+  const [previousOdometerError, setPreviousOdometerError] = useState('');
 
   const {
     position: gpsPosition,
@@ -53,6 +61,7 @@ export default function OperatorDashboardPage() {
   const [photos, setPhotos] = useState({
     PLATE: null,
     ODOMETER: null,
+    PUMP_DISPLAY: null,
     RECEIPT: null,
   });
   const photosRef = useRef(photos);
@@ -87,6 +96,38 @@ export default function OperatorDashboardPage() {
   useEffect(() => {
     loadMasterData();
   }, [loadMasterData]);
+
+  useEffect(() => {
+    if (!selectedVehicleId) {
+      setPreviousOdometer(null);
+      setPreviousOdometerError('');
+      setPreviousOdometerLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+    setPreviousOdometer(null);
+    setPreviousOdometerError('');
+    setPreviousOdometerLoading(true);
+    getPreviousOdometer(selectedVehicleId)
+      .then((result) => {
+        if (active) setPreviousOdometer(result.previous_odometer);
+      })
+      .catch((err) => {
+        if (active) {
+          setPreviousOdometerError(
+            extractApiError(err, "Could not load the vehicle's previous valid odometer.")
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setPreviousOdometerLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedVehicleId]);
 
   useEffect(() => {
     if (!locationVerification?.expires_at) return undefined;
@@ -193,8 +234,11 @@ export default function OperatorDashboardPage() {
     });
   }, []);
 
-  const allThreePhotosCaptured = Boolean(
-    photos.PLATE?.blob && photos.ODOMETER?.blob && photos.RECEIPT?.blob
+  const allRequiredPhotosCaptured = Boolean(
+    photos.PLATE?.blob &&
+      photos.ODOMETER?.blob &&
+      photos.PUMP_DISPLAY?.blob &&
+      photos.RECEIPT?.blob
   );
   const secondsUntilExpiry = locationVerification?.expires_at
     ? Math.max(0, Math.ceil((locationVerification.expires_at - verificationClock) / 1000))
@@ -212,11 +256,18 @@ export default function OperatorDashboardPage() {
     if (!selectedVehicleId) return 'Step 1: Please select a vehicle.';
     if (!selectedPumpId) return 'Step 2: Please select an authorized petrol pump.';
     if (!isLocationVerified) return 'Step 3: Live GPS location must be verified before submitting.';
-    if (!allThreePhotosCaptured) {
-      return 'Step 4: All three mandatory live photos (PLATE, ODOMETER, RECEIPT) must be captured.';
+    if (!allRequiredPhotosCaptured) {
+      return 'Step 4: All four mandatory live photos (PLATE, ODOMETER, PUMP_DISPLAY, RECEIPT) must be captured.';
+    }
+    if (previousOdometerError) return previousOdometerError;
+    if (previousOdometerLoading || previousOdometer == null) {
+      return "The selected vehicle's previous valid odometer reading is still loading.";
     }
     if (!currentOdometer.trim() || !Number.isFinite(odo) || odo <= 0) {
       return 'Step 5: Enter a valid positive current odometer reading.';
+    }
+    if (odo <= previousOdometer) {
+      return `Current odometer must be greater than the previous valid reading (${formatNumber(previousOdometer)} km).`;
     }
     if (!fuelLitres.trim() || !Number.isFinite(litres) || litres <= 0) {
       return 'Step 5: Enter a valid positive fuel quantity in litres.';
@@ -252,13 +303,17 @@ export default function OperatorDashboardPage() {
       // Capture fresh GPS coordinates right before final submission
       const freshCoords = await getCurrentLocation();
 
-      // Upload all three mandatory photos via modular upload adapter
+      // Upload all four mandatory photos via modular upload adapter
       const uploadedPhotos = await Promise.all([
         uploadFuelPhoto(photos.PLATE.blob, 'PLATE', {
           petrolPumpId: selectedPumpId,
           gpsVerificationToken: locationVerification.gps_verification_token,
         }),
         uploadFuelPhoto(photos.ODOMETER.blob, 'ODOMETER', {
+          petrolPumpId: selectedPumpId,
+          gpsVerificationToken: locationVerification.gps_verification_token,
+        }),
+        uploadFuelPhoto(photos.PUMP_DISPLAY.blob, 'PUMP_DISPLAY', {
           petrolPumpId: selectedPumpId,
           gpsVerificationToken: locationVerification.gps_verification_token,
         }),
@@ -302,7 +357,7 @@ export default function OperatorDashboardPage() {
     Object.values(photosRef.current).forEach((item) => {
       if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
     });
-    setPhotos({ PLATE: null, ODOMETER: null, RECEIPT: null });
+    setPhotos({ PLATE: null, ODOMETER: null, PUMP_DISPLAY: null, RECEIPT: null });
     setSelectedVehicleId('');
     setSelectedPumpId('');
     setLocationVerification(null);
@@ -454,7 +509,7 @@ export default function OperatorDashboardPage() {
                     {vehicle.model || 'Standard Fleet Vehicle'}
                   </p>
                   <p className="text-xs font-semibold text-slate-700 mt-2">
-                    Last Odometer: {formatNumber(vehicle.latest_odometer ?? vehicle.initial_odometer)} km
+                    Previous Odometer: {formatNumber(vehicle.latest_odometer ?? vehicle.initial_odometer)} km
                   </p>
                 </button>
               );
@@ -602,11 +657,11 @@ export default function OperatorDashboardPage() {
           </span>
           <h3 className="text-lg font-bold text-slate-900">Capture Mandatory Live Photos</h3>
           <p className="text-sm text-slate-600 mt-0.5">
-            Capture all three photos directly with your tablet camera. Gallery uploads are disabled.
+            Capture all four photos directly with your tablet camera. Gallery uploads are disabled.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
           {PHOTO_SLOTS.map((slot) => (
             <CameraCaptureCard
               key={slot.photoType}
@@ -652,10 +707,19 @@ export default function OperatorDashboardPage() {
             />
             {selectedVehicle && (
               <p className="text-xs text-slate-500 mt-1.5">
-                Last recorded odometer for {selectedVehicle.vehicle_number}:{' '}
+                Previous valid reading for {selectedVehicle.vehicle_number}:{' '}
                 <strong>
-                  {formatNumber(selectedVehicle.latest_odometer ?? selectedVehicle.initial_odometer)} km
+                  {previousOdometerLoading
+                    ? 'Loading...'
+                    : previousOdometer == null
+                      ? 'Unavailable'
+                      : `${formatNumber(previousOdometer)} km`}
                 </strong>
+              </p>
+            )}
+            {previousOdometerError && (
+              <p role="alert" className="text-xs text-red-700 mt-1.5">
+                {previousOdometerError}
               </p>
             )}
           </div>

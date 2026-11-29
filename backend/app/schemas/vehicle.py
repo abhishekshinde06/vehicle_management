@@ -45,3 +45,8 @@ class VehicleResponse(VehicleBase):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class PreviousOdometerResponse(BaseModel):
+    vehicle_id: str
+    previous_odometer: float

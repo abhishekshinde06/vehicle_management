@@ -4,7 +4,7 @@ Concurrent Submission & Alembic Migration Tests
 Validates:
 1. Concurrent fuel entry submissions for the same vehicle serialize safely.
 2. Concurrent owner verification (approve/reject) allows only one winner (200 + 409).
-3. Alembic migrations 0001 -> 0005 upgrade and downgrade cleanly on SQLite,
+3. Alembic migrations 0001 -> 0006 upgrade and downgrade cleanly on SQLite,
    and generate valid PostgreSQL DDL offline (plus optional live PostgreSQL test
    when POSTGRES_TEST_DATABASE_URL is configured).
 """
@@ -19,7 +19,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
@@ -38,12 +38,6 @@ def make_jpeg_bytes() -> bytes:
 @pytest.fixture
 def concurrent_env(tmp_path, monkeypatch):
     db_path = tmp_path / "concurrent_test.db"
-    upload_dir = tmp_path / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
-    monkeypatch.setattr(settings, "USE_S3", False)
-    monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
-
     engine = create_engine(
         f"sqlite:///{db_path}",
         connect_args={"check_same_thread": False, "timeout": 30},
@@ -94,7 +88,7 @@ def _upload_photo_set(client, op_headers):
     gps_token = gps_res.json()["gps_verification_token"]
 
     photos = []
-    for ptype in ("PLATE", "ODOMETER", "RECEIPT"):
+    for ptype in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"):
         res = client.post(
             "/api/fuel-entries/upload-photo",
             headers=op_headers,
@@ -143,6 +137,65 @@ def test_concurrent_same_odometer_submissions_for_vehicle(concurrent_env):
 
     with TestingSession() as db:
         assert db.query(FuelEntry).count() == 1
+
+
+def test_previous_odometer_partial_refills_and_rejection_recalculate_mileage(concurrent_env):
+    client, TestingSession, op_headers, owner_headers = concurrent_env
+
+    def submit(odometer, litres, full_tank):
+        gps_token, photos = _upload_photo_set(client, op_headers)
+        response = client.post(
+            "/api/fuel-entries/",
+            headers=op_headers,
+            json={
+                "vehicle_id": "conc-veh",
+                "petrol_pump_id": "conc-pump",
+                "gps_verification_token": gps_token,
+                "current_odometer": odometer,
+                "fuel_litres": litres,
+                "is_full_tank": full_tank,
+                "latitude": 18.5204,
+                "longitude": 73.8567,
+                "accuracy_m": 10.0,
+                "photos": photos,
+            },
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    first_full = submit(10500.0, 50.0, True)
+    partial = submit(10600.0, 10.0, False)
+    second_full = submit(10800.0, 40.0, True)
+    assert partial["mileage_kmpl"] is None
+    assert second_full["previous_odometer"] == 10600.0
+    assert second_full["distance_km"] == 200.0
+    assert second_full["mileage_kmpl"] == 6.0
+
+    previous = client.get(
+        "/api/vehicles/conc-veh/previous-odometer", headers=op_headers
+    )
+    assert previous.status_code == 200
+    assert previous.json()["previous_odometer"] == 10800.0
+
+    rejected = client.patch(
+        f"/api/fuel-entries/{partial['id']}/verify",
+        headers=owner_headers,
+        json={"status": "REJECTED", "rejection_reason": "Incorrect fuel record"},
+    )
+    assert rejected.status_code == 200, rejected.text
+
+    with TestingSession() as db:
+        recalculated = db.query(FuelEntry).filter(FuelEntry.id == second_full["id"]).one()
+        assert recalculated.previous_odometer == 10500.0
+        assert recalculated.distance_km == 300.0
+        assert recalculated.mileage_kmpl == 7.5
+        assert db.query(FuelEntry).filter(FuelEntry.id == first_full["id"]).one().status == "PENDING"
+
+    latest = client.get(
+        "/api/vehicles/conc-veh/previous-odometer", headers=op_headers
+    )
+    assert latest.status_code == 200
+    assert latest.json()["previous_odometer"] == 10800.0
 
 
 def test_concurrent_owner_verification_only_succeeds_once(concurrent_env):
@@ -205,8 +258,28 @@ class TestAlembicMigrations:
         monkeypatch.setattr(settings, "DATABASE_URL", db_url)
 
         cfg = self._make_alembic_config(db_url)
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0005_ocr_verification_fields")
 
+        engine = create_engine(db_url)
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO users (id, username, password_hash, role) "
+                    "VALUES ('legacy-owner', 'legacy_owner', 'hash', 'owner')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO uploaded_photos "
+                    "(id, uploader_id, photo_type, storage_type, storage_reference, "
+                    "content_type, size_bytes, is_used, created_at) "
+                    "VALUES ('legacy-photo', 'legacy-owner', 'PLATE', 'local', "
+                    "'legacy.jpg', 'image/jpeg', 10, 0, '2026-01-01 00:00:00')"
+                )
+            )
+        engine.dispose()
+
+        command.upgrade(cfg, "head")
         engine = create_engine(db_url)
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
@@ -224,6 +297,19 @@ class TestAlembicMigrations:
 
         uploaded_cols = {col["name"] for col in inspector.get_columns("uploaded_photos")}
         assert {"id", "uploader_id", "petrol_pump_id", "photo_type", "storage_reference", "is_used"} <= uploaded_cols
+        storage_default = next(
+            col["default"]
+            for col in inspector.get_columns("uploaded_photos")
+            if col["name"] == "storage_type"
+        )
+        assert "s3" in storage_default
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT storage_type FROM uploaded_photos "
+                    "WHERE id = 'legacy-photo'"
+                )
+            ).scalar_one() == "local"
         engine.dispose()
 
         command.downgrade(cfg, "base")

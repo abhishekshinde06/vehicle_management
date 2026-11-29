@@ -140,6 +140,7 @@ export default function OwnerFuelEntryDetailPage() {
     const map = {
       PLATE: entry.photo_plate_url || null,
       ODOMETER: entry.photo_odometer_url || null,
+      PUMP_DISPLAY: entry.photo_pump_display_url || null,
       RECEIPT: entry.photo_receipt_url || null,
     };
     if (Array.isArray(entry.photos)) {
@@ -429,10 +430,11 @@ export default function OwnerFuelEntryDetailPage() {
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
           <PhotoCard photoType="PLATE" label="Vehicle Number Plate" photoUrl={photoMap.PLATE} />
           <PhotoCard photoType="ODOMETER" label="Dashboard Odometer" photoUrl={photoMap.ODOMETER} />
-          <PhotoCard photoType="RECEIPT" label="Pump / Fuel Receipt" photoUrl={photoMap.RECEIPT} />
+          <PhotoCard photoType="PUMP_DISPLAY" label="Fuel Pump Display" photoUrl={photoMap.PUMP_DISPLAY} />
+          <PhotoCard photoType="RECEIPT" label="Fuel Receipt" photoUrl={photoMap.RECEIPT} />
         </div>
       </section>
 

@@ -37,9 +37,6 @@ def make_jpeg_bytes() -> bytes:
 
 @pytest.fixture
 def isolated_client(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "USE_S3", False)
-    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
-
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -100,7 +97,7 @@ def _verify_gps(client, headers, pump_id, lat=18.5204, lon=73.8567):
 
 def _upload_three(client, headers, pump_id, gps_token):
     photos = []
-    for ptype in ("PLATE", "ODOMETER", "RECEIPT"):
+    for ptype in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"):
         res = client.post(
             "/api/fuel-entries/upload-photo",
             headers=headers,

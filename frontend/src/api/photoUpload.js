@@ -63,6 +63,10 @@ export async function loadFuelPhoto(photoUrl) {
   }
 
   const responsePath = resolved.pathname.slice(apiPath.length) + resolved.search;
-  const response = await apiClient.get(responsePath, { responseType: 'blob' });
-  return URL.createObjectURL(response.data);
+  const response = await apiClient.get(responsePath);
+  const signedUrl = response.data?.url;
+  if (!signedUrl) {
+    throw new Error('Photo retrieval did not return an authorized S3 URL.');
+  }
+  return signedUrl;
 }

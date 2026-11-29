@@ -13,8 +13,7 @@ Transactional API routes managing fueling entries and authenticated photo storag
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Response
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.geofence import calculate_distance_m, verify_geofence
-from app.core.mileage import calculate_mileage
+from app.core.mileage import calculate_mileage, get_previous_valid_odometer
 from app.core.ocr import verify_image_reading
 from app.models import FuelEntry, Vehicle, PetrolPump, AuditLog, User, EntryPhoto, UploadedPhoto
 from app.routes.deps import get_current_user, get_current_operator, get_current_owner
@@ -52,7 +51,7 @@ from app.core.security import (
 
 router = APIRouter()
 
-VALID_PHOTO_TYPES = {"PLATE", "ODOMETER", "RECEIPT"}
+VALID_PHOTO_TYPES = {"PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"}
 
 
 def _build_photo_retrieval_url(photo_id: str) -> str:
@@ -144,7 +143,9 @@ def _evaluate_entry_ocr(
     summary="Upload Live Camera Photo",
 )
 async def upload_photo(
-    photo_type: str = Form(..., description="Photo type: PLATE, ODOMETER, or RECEIPT"),
+    photo_type: str = Form(
+        ..., description="Photo type: PLATE, ODOMETER, PUMP_DISPLAY, or RECEIPT"
+    ),
     file: UploadFile = File(..., description="Image file to upload (JPEG, PNG, WebP; max 5 MB)"),
     petrol_pump_id: str = Form(...),
     gps_verification_token: str = Form(...),
@@ -153,8 +154,8 @@ async def upload_photo(
 ):
     """
     Validates image bytes with Pillow (rejects empty, oversized >5 MB, corrupted, or
-    unsupported files), stores the image in local disk or configured S3 storage, and
-    tracks the upload in `uploaded_photos` bound to the authenticated uploader.
+    unsupported files), stores the image in private S3, and
+    tracks the S3 object in `uploaded_photos` bound to the authenticated uploader.
     """
         # Validate GPS verification token
     if not validate_gps_verification_token(
@@ -182,7 +183,7 @@ async def upload_photo(
     if normalized_type not in VALID_PHOTO_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid photo_type. Must be one of: PLATE, ODOMETER, RECEIPT.",
+            detail="Invalid photo_type. Must be one of: PLATE, ODOMETER, PUMP_DISPLAY, RECEIPT.",
         )
 
     contents = await file.read(settings.MAX_IMAGE_SIZE_BYTES + 1)
@@ -251,6 +252,7 @@ async def upload_photo(
 @router.get("/photos/{photo_id}", summary="Retrieve Authenticated Fuel Entry Photo")
 def get_photo(
     photo_id: str,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -301,17 +303,14 @@ def get_photo(
                 )
 
     try:
-        image_bytes = read_image(uploaded.storage_reference, uploaded.storage_type)
+        signed_url = get_viewable_url(uploaded.storage_reference)
     except PhotoNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except StorageError as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
-    return Response(
-        content=image_bytes,
-        media_type=uploaded.content_type,
-        headers={"Cache-Control": "private, no-store"},
-    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"url": signed_url, "expires_in": 300}
 
 
 @router.post("/", response_model=FuelEntryResponse, status_code=status.HTTP_201_CREATED, summary="Submit Fuel Entry")
@@ -329,7 +328,7 @@ def create_fuel_entry(
     3. Validates GPS coordinates against the authorized petrol pump geofence.
     4. Validates that current odometer > previous odometer.
     5. Calculates distance and full-to-full mileage including intermediate partial refills.
-    6. Validates that all three uploaded photos exist, belong to the authenticated
+    6. Validates that all four uploaded photos exist, belong to the authenticated
        operator, match the required photo types, and have not already been used,
        with database-level protection against concurrent reuse.
     7. Creates `FuelEntry`, `EntryPhoto`, and `AuditLog` records atomically.
@@ -413,13 +412,7 @@ def create_fuel_entry(
     )
 
     # 3. Retrieve previous odometer reading
-    latest_entry = (
-        db.query(FuelEntry)
-        .filter(FuelEntry.vehicle_id == vehicle.id, FuelEntry.status != "REJECTED")
-        .order_by(FuelEntry.created_at.desc(), FuelEntry.id.desc())
-        .first()
-    )
-    previous_odometer = latest_entry.current_odometer if latest_entry else vehicle.initial_odometer
+    previous_odometer = get_previous_valid_odometer(db, vehicle)
 
     # 4. Strict Validation: Current odometer must be greater than previous
     if entry_in.current_odometer <= previous_odometer:
@@ -431,10 +424,10 @@ def create_fuel_entry(
     # 5. Resolve and lock uploaded photos in deterministic ID order to prevent race conditions
     resolved_items = [(p, _extract_uploaded_photo_id(p)) for p in entry_in.photos]
     resolved_ids = [item[1] for item in resolved_items]
-    if len(set(resolved_ids)) != 3:
+    if len(set(resolved_ids)) != 4:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Three distinct uploaded photos are required.",
+            detail="Four distinct uploaded photos are required.",
         )
 
     locked_photos = (
@@ -820,6 +813,7 @@ def _format_entry_response(entry: FuelEntry, vehicle: Vehicle, pump: PetrolPump,
     photos_data = []
     plate_url = None
     odometer_url = None
+    pump_display_url = None
     receipt_url = None
 
     if entry.photos:
@@ -829,7 +823,7 @@ def _format_entry_response(entry: FuelEntry, vehicle: Vehicle, pump: PetrolPump,
                 if p.uploaded_photo_id
                 else p.photo_url
             )
-            viewable_url = get_viewable_url(raw_url)
+            viewable_url = raw_url
             photos_data.append({
                 "id": p.id,
                 "uploaded_photo_id": p.uploaded_photo_id,
@@ -841,6 +835,8 @@ def _format_entry_response(entry: FuelEntry, vehicle: Vehicle, pump: PetrolPump,
                 plate_url = viewable_url
             elif p.photo_type == "ODOMETER" and not odometer_url:
                 odometer_url = viewable_url
+            elif p.photo_type == "PUMP_DISPLAY" and not pump_display_url:
+                pump_display_url = viewable_url
             elif p.photo_type == "RECEIPT" and not receipt_url:
                 receipt_url = viewable_url
 
@@ -858,6 +854,7 @@ def _format_entry_response(entry: FuelEntry, vehicle: Vehicle, pump: PetrolPump,
         "photos": photos_data,
         "photo_plate_url": plate_url,
         "photo_odometer_url": odometer_url,
+        "photo_pump_display_url": pump_display_url,
         "photo_receipt_url": receipt_url,
         "latitude": entry.latitude,
         "longitude": entry.longitude,

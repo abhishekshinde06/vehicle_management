@@ -20,8 +20,8 @@ class UploadedPhotoResponse(BaseModel):
 class EntryPhotoBase(BaseModel):
     photo_type: str = Field(
         ...,
-        pattern="^(PLATE|ODOMETER|RECEIPT)$",
-        description="Type of photo: PLATE, ODOMETER, or RECEIPT",
+        pattern="^(PLATE|ODOMETER|PUMP_DISPLAY|RECEIPT)$",
+        description="Type of photo: PLATE, ODOMETER, PUMP_DISPLAY, or RECEIPT",
     )
     photo_url: str = Field(
         ...,
@@ -42,8 +42,8 @@ class EntryPhotoBase(BaseModel):
 class EntryPhotoCreate(BaseModel):
     photo_type: str = Field(
         ...,
-        pattern="^(PLATE|ODOMETER|RECEIPT)$",
-        description="Type of photo: PLATE, ODOMETER, or RECEIPT",
+        pattern="^(PLATE|ODOMETER|PUMP_DISPLAY|RECEIPT)$",
+        description="Type of photo: PLATE, ODOMETER, PUMP_DISPLAY, or RECEIPT",
     )
     photo_id: Optional[str] = Field(
         default=None,
@@ -109,9 +109,9 @@ class FuelEntryCreate(BaseModel):
     # List of attached photos (stored in entry_photos table)
     photos: List[EntryPhotoCreate] = Field(
         ...,
-        min_length=3,
-        max_length=3,
-        description="Exactly three photos: PLATE, ODOMETER, RECEIPT",
+        min_length=4,
+        max_length=4,
+        description="Exactly four photos: PLATE, ODOMETER, PUMP_DISPLAY, RECEIPT",
     )
 
     # GPS coordinates for geofencing check
@@ -146,22 +146,18 @@ class FuelEntryCreate(BaseModel):
     @model_validator(mode="after")
     def validate_required_photos(self):
         """
-        Ensure all three required photo types are provided exactly once,
+        Ensure all four required photo types are provided exactly once,
         with non-empty and non-duplicate references.
         """
-        required_types = {"PLATE", "ODOMETER", "RECEIPT"}
+        required_types = {"PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"}
 
-        if not self.photos or len(self.photos) != 3:
-            raise ValueError(
-                "Exactly one PLATE, ODOMETER and RECEIPT photo is required"
-            )
+        if not self.photos or len(self.photos) != 4:
+            raise ValueError("Exactly one of each required photo type is required")
 
         photo_types = [photo.photo_type for photo in self.photos]
 
-        if set(photo_types) != required_types or len(photo_types) != 3:
-            raise ValueError(
-                "Exactly one PLATE, ODOMETER and RECEIPT photo is required"
-            )
+        if set(photo_types) != required_types or len(photo_types) != 4:
+            raise ValueError("Exactly one of each required photo type is required")
 
         urls = []
         photo_ids = []
@@ -216,6 +212,7 @@ class FuelEntryResponse(BaseModel):
     photo_plate_url: Optional[str] = None
     photo_odometer_url: Optional[str] = None
     photo_receipt_url: Optional[str] = None
+    photo_pump_display_url: Optional[str] = None
 
     latitude: Optional[float] = None
     longitude: Optional[float] = None

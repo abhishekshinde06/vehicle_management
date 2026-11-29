@@ -80,7 +80,7 @@ Prerequisites:
 
 ```bash
 cd frontend
-npm install
+npm ci
 ```
 
 ---
@@ -97,8 +97,9 @@ Available variables:
 
 - `VITE_API_BASE_URL` (default: `http://localhost:8000/api`)
   Base URL of the FastAPI backend API including the `/api` prefix.
-- `VITE_ENABLE_DEV_PHOTO_UPLOAD` (default: `false`)
-  Keep `false` while the production secure photo upload module is under development (disables final fuel entry submission with a clear dependency notice). Set to `true` only if you want local development testing against the existing `POST /api/fuel-entries/upload-photo` endpoint.
+- `package-lock.json` pins the direct and transitive frontend dependencies; use `npm ci` for reproducible installs.
+
+Fuel photos are uploaded to private AWS S3 and viewed through short-lived presigned URLs issued only after backend authorization. Configure `S3_BUCKET_NAME`, `AWS_REGION`, and AWS credentials or an IAM role in the backend environment. Existing local photo records are retained but must be migrated to S3 before those images can be retrieved.
 
 ---
 
@@ -137,12 +138,16 @@ npm run preview
 | Current User | `GET /api/auth/me` | Validates stored JWT on app startup |
 | List Operators | `GET /api/auth/operators` | Owner only |
 | Create Operator | `POST /api/auth/create-operator` | Owner only (`password` min 8 chars) |
-| List Vehicles | `GET /api/vehicles/` | Authenticated (returns `latest_odometer`) |
+| List Vehicles | `GET /api/vehicles/` | Authenticated (returns the latest non-rejected odometer) |
+| Previous Vehicle Odometer | `GET /api/vehicles/{id}/previous-odometer` | Authenticated; excludes rejected entries |
 | Add Vehicle | `POST /api/vehicles/` | Owner only |
 | List Petrol Pumps | `GET /api/petrol-pumps/` | Authenticated |
 | Register Petrol Pump | `POST /api/petrol-pumps/` | Owner only (`latitude`, `longitude`, `radius_meters`) |
+| Update Petrol Pump | `PUT /api/petrol-pumps/{id}` | Owner only; duplicate locations within 20 m are rejected |
+| Search Pump Address | `GET /api/petrol-pumps/geocode/search?q=...` | Owner only; cached, rate-limited OpenStreetMap Nominatim search |
+| Resolve Pump Coordinates | `GET /api/petrol-pumps/geocode/reverse` | Owner only; resolves map coordinates to an address |
 | Verify GPS Location | `POST /api/fuel-entries/verify-location` | Operator/Owner (`petrol_pump_id`, `latitude`, `longitude`, `accuracy_m`) |
-| Submit Fuel Entry | `POST /api/fuel-entries/` | Requires fresh GPS + 3 unique photo URLs (`PLATE`, `ODOMETER`, `RECEIPT`) |
+| Submit Fuel Entry | `POST /api/fuel-entries/` | Requires fresh GPS + 4 unique live photos (`PLATE`, `ODOMETER`, `PUMP_DISPLAY`, `RECEIPT`) |
 | List Fuel Entries | `GET /api/fuel-entries/` | Supports `vehicle_id`, `petrol_pump_id`, `status`, `start_date`, `end_date` |
 | Fuel Entry Details | `GET /api/fuel-entries/{id}` | Operator restricted to own entries |
 | Approve / Reject | `PATCH /api/fuel-entries/{id}/verify` | Owner only; `rejection_reason` required for `REJECTED`; `409` if already reviewed |
@@ -165,10 +170,6 @@ Recommended ways to test on mobile/tablet:
 
 ---
 
-## Pending Backend Dependencies
+## Location Search
 
-1. **Secure Photo Upload & Retrieval Module (`src/api/photoUpload.js`)**
-   - Production authenticated upload (e.g., S3 presigned URLs) and secure photo retrieval are still under development.
-   - Until enabled, live camera capture, preview, and retake work locally in memory, and final submission is disabled with a clear dependency banner rather than generating fake photo URLs.
-2. **Automated OCR Reading Verification**
-   - Backend OCR integration for odometer and pump receipt verification is pending; no simulated or fake OCR results are displayed in the UI.
+Pump address search and reverse geocoding use the public OpenStreetMap Nominatim service through the backend. Requests are cached and globally paced to respect the public service's usage policy. Configure an identifiable `NOMINATIM_USER_AGENT`; transient upstream failures and rate limits are shown to the owner rather than treated as successful searches.

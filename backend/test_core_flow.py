@@ -30,7 +30,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from PIL import Image
-from app.core.config import settings
 from app.main import app
 from app.core.database import Base, get_db
 from app.core.security import get_password_hash
@@ -246,12 +245,6 @@ def test_login_owner():
     data = res.json()
     assert "access_token" in data
     assert data["role"] == "owner"
-@pytest.fixture(autouse=True)
-def isolate_photo_storage(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "USE_S3", False)
-    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
-
-
 def get_gps_token(client, headers, pump):
     response = client.post(
         "/api/fuel-entries/verify-location",
@@ -294,7 +287,7 @@ def upload_test_photo(client, headers, photo_type, pump_id, gps_token):
     return response.json()
 
 
-def upload_three_photos(client, headers, pump_id, gps_token):
+def upload_required_photos(client, headers, pump_id, gps_token):
     return [
         {
             "photo_type": photo_type,
@@ -302,7 +295,7 @@ def upload_three_photos(client, headers, pump_id, gps_token):
                 client, headers, photo_type, pump_id, gps_token
             )["photo_url"],
         }
-        for photo_type in ("PLATE", "ODOMETER", "RECEIPT")
+        for photo_type in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT")
     ]
 
 def test_photo_upload():
@@ -350,7 +343,7 @@ def test_fuel_entry_and_mileage_calculation():
     - Authenticates as Operator.
     - Queries fleet vehicles (/api/vehicles).
     - Queries authorized petrol pumps (/api/petrol-pumps).
-    - Submits a fuel entry with 3 photos (PLATE, ODOMETER, RECEIPT) and GPS coordinates.
+    - Submits a fuel entry with four mandatory photos and GPS coordinates.
     - Asserts:
         * Distance Travelled = 45,600 - 45,000 = 600.0 km
         * Mileage = 600 / 100 = 6.0 km/L
@@ -387,7 +380,7 @@ def test_fuel_entry_and_mileage_calculation():
 
     gps_token = get_gps_token(client, headers, pump)
 
-    # Initial odometer is 45000. Let's record 45600 with 100 Litres + 3 attached photos + GPS
+    # Initial odometer is 45000. Record 45600 with 100 litres, four photos and GPS.
     entry_payload = {
         "gps_verification_token": gps_token,
         "vehicle_id": vehicle["id"],
@@ -398,7 +391,7 @@ def test_fuel_entry_and_mileage_calculation():
         "latitude": pump["latitude"] + 0.0001,  # ~11 meters away
         "longitude": pump["longitude"] + 0.0001,
         "accuracy_m": 10.0,
-        "photos": upload_three_photos(
+        "photos": upload_required_photos(
             client, headers, pump["id"], gps_token
         ),
     }
@@ -417,7 +410,7 @@ def test_fuel_entry_and_mileage_calculation():
     assert entry_data["distance_from_pump_m"] <= pump["radius_meters"]
 
     # Verify separate entry_photos table was populated and linked
-    assert len(entry_data["photos"]) == 3
+    assert len(entry_data["photos"]) == 4
     photo_types = [p["photo_type"] for p in entry_data["photos"]]
     assert "PLATE" in photo_types
     assert "ODOMETER" in photo_types
@@ -434,7 +427,7 @@ def test_fuel_entry_and_mileage_calculation():
         "latitude": pump["latitude"] + 0.0001,
         "longitude": pump["longitude"] + 0.0001,
         "accuracy_m": 10.0,
-        "photos": upload_three_photos(
+        "photos": upload_required_photos(
             client, headers, pump["id"], gps_token
         ),
     }
