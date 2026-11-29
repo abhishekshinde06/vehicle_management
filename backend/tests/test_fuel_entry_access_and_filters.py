@@ -22,9 +22,6 @@ from app.models import User, Vehicle, PetrolPump, FuelEntry
 
 @pytest.fixture
 def isolated_client(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "USE_S3", False)
-    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
-
     test_engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -89,7 +86,7 @@ def upload_three_photos(
 ):
     photos = []
 
-    for photo_type in ("PLATE", "ODOMETER", "RECEIPT"):
+    for photo_type in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"):
         buffer = io.BytesIO()
 
         Image.new("RGB", (100, 100), "white").save(
@@ -612,6 +609,10 @@ def test_schema_validations_over_http(isolated_client):
             "photo_url": "/uploads/same.jpg",
         },
         {
+            "photo_type": "PUMP_DISPLAY",
+            "photo_url": "/uploads/p.jpg",
+        },
+        {
             "photo_type": "RECEIPT",
             "photo_url": "/uploads/r.jpg",
         },
@@ -636,6 +637,10 @@ def test_schema_validations_over_http(isolated_client):
         {
             "photo_type": "ODOMETER",
             "photo_url": "/uploads/o.jpg",
+        },
+        {
+            "photo_type": "PUMP_DISPLAY",
+            "photo_url": "/uploads/p.jpg",
         },
         {
             "photo_type": "RECEIPT",

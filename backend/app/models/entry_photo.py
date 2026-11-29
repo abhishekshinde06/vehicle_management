@@ -4,7 +4,8 @@ Entry Photo Model
 Stores photo attachments associated with a fueling entry:
 - 'PLATE': Live photo of the vehicle license plate.
 - 'ODOMETER': Live photo of the vehicle dashboard odometer meter.
-- 'RECEIPT': Live photo of the fuel pump display or printed fuel receipt.
+- 'PUMP_DISPLAY': Live photo of the pump display.
+- 'RECEIPT': Live photo of the printed fuel receipt.
 
 Links uniquely to `uploaded_photos.id` so a single uploaded photo cannot be
 attached concurrently or repeatedly to multiple fuel entries.
@@ -33,7 +34,7 @@ class EntryPhoto(Base):
         nullable=True,
         unique=True,
     )
-    photo_type = Column(String, nullable=False)  # "PLATE", "ODOMETER", "RECEIPT"
+    photo_type = Column(String, nullable=False)
     photo_url = Column(String, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 

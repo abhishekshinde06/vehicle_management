@@ -42,9 +42,6 @@ def make_ocr_image_bytes(text: str | None = None) -> bytes:
 
 @pytest.fixture
 def ocr_client(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "USE_S3", False)
-    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
-
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -99,7 +96,12 @@ def _submit_with_images(client, op_headers, odo_value, fuel_value, odo_text, rec
     gps_token = gps_res.json()["gps_verification_token"]
 
     uploads = []
-    for ptype, text in (("PLATE", "MH12"), ("ODOMETER", odo_text), ("RECEIPT", receipt_text)):
+    for ptype, text in (
+        ("PLATE", "MH12"),
+        ("ODOMETER", odo_text),
+        ("PUMP_DISPLAY", None),
+        ("RECEIPT", receipt_text),
+    ):
         up_res = client.post(
             "/api/fuel-entries/upload-photo",
             headers=op_headers,

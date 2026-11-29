@@ -36,7 +36,7 @@ def seed_three_photos(TestingSession, uploader_id, pump_id):
     photos = []
 
     with TestingSession() as db:
-        for ptype in ("PLATE", "ODOMETER", "RECEIPT"):
+        for ptype in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"):
             pid = str(uuid.uuid4())
 
             db.add(
@@ -45,8 +45,8 @@ def seed_three_photos(TestingSession, uploader_id, pump_id):
                     uploader_id=uploader_id,
                     petrol_pump_id=pump_id,
                     photo_type=ptype,
-                    storage_type="local",
-                    storage_reference=f"{pid}.jpg",
+                    storage_type="s3",
+                    storage_reference=f"fuel-photos/{pid}.jpg",
                     content_type="image/jpeg",
                     size_bytes=1024,
                     is_used=False,

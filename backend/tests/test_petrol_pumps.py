@@ -5,11 +5,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import patch
 from app.main import app
 from app.core.database import Base, get_db
 from app.core.security import get_password_hash, create_access_token
 from app.models.user import User
 from app.models.petrol_pump import PetrolPump
+from app.services.geocoding import GeocodingRateLimited
 
 
 @pytest.fixture
@@ -147,6 +149,37 @@ class TestListPetrolPumps:
         assert isinstance(res.json(), list)
 
 
+class TestPetrolPumpGeocoding:
+    def test_address_search_returns_selectable_coordinates(self, client, owner_headers):
+        results = [
+            {
+                "address": "10 Main Street, Pune",
+                "latitude": 18.52,
+                "longitude": 73.85,
+            }
+        ]
+        with patch("app.routes.petrol_pumps.search_address", return_value=results):
+            response = client.get(
+                "/api/petrol-pumps/geocode/search",
+                params={"q": "10 Main Street"},
+                headers=owner_headers,
+            )
+        assert response.status_code == 200
+        assert response.json() == results
+
+    def test_address_search_exposes_upstream_rate_limit(self, client, owner_headers):
+        with patch(
+            "app.routes.petrol_pumps.search_address",
+            side_effect=GeocodingRateLimited("30"),
+        ):
+            response = client.get(
+                "/api/petrol-pumps/geocode/search",
+                params={"q": "10 Main Street"},
+                headers=owner_headers,
+            )
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "30"
+
 class TestCreatePetrolPump:
 
     def test_create_as_owner(
@@ -201,9 +234,9 @@ class TestCreatePetrolPump:
             headers=owner_headers
         )
 
-        assert res.status_code == 400
+        assert res.status_code == 409
 
-    def test_nearby_pump_allowed(
+    def test_nearby_pump_rejected_within_threshold(
         self, client, owner_headers, payload
     ):
         payload["latitude"] = 18.7306
@@ -215,7 +248,42 @@ class TestCreatePetrolPump:
             headers=owner_headers
         )
 
+        assert res.status_code == 409
+
+    def test_pump_more_than_threshold_away_is_allowed(
+        self, client, owner_headers, payload
+    ):
+        payload["latitude"] = 18.7308
+        payload["longitude"] = 73.6552
+        res = client.post("/api/petrol-pumps/", json=payload, headers=owner_headers)
         assert res.status_code == 201
+
+    def test_update_rejects_nearby_existing_pump(
+        self, client, owner_headers, payload, session_factory
+    ):
+        with session_factory() as db:
+            existing_id = db.query(PetrolPump).filter(
+                PetrolPump.name == "Existing Petrol Pump"
+            ).one().id
+            db.add(
+                PetrolPump(
+                    name="Nearby Update Target",
+                    latitude=18.731,
+                    longitude=73.6552,
+                    radius_meters=100.0,
+                    is_active=True,
+                )
+            )
+            db.commit()
+
+        payload["latitude"] = 18.731
+        payload["longitude"] = 73.6552
+        res = client.put(
+            f"/api/petrol-pumps/{existing_id}",
+            json=payload,
+            headers=owner_headers,
+        )
+        assert res.status_code == 409
 
     def test_operator_forbidden(
         self, client, operator_headers, payload
@@ -260,10 +328,13 @@ class TestCreatePetrolPump:
         )
 
         assert res.status_code == 422
-    @pytest.mark.parametrize("duplicate_type", ["name", "coordinates"])
+    @pytest.mark.parametrize(
+        "duplicate_type,expected_status",
+        [("name", 400), ("coordinates", 409)],
+    )
     def test_concurrent_duplicate_registration(
         self, client, owner_headers, payload,
-        session_factory, duplicate_type
+        session_factory, duplicate_type, expected_status
     ):
         first = payload.copy()
         second = payload.copy()
@@ -288,7 +359,7 @@ class TestCreatePetrolPump:
         with ThreadPoolExecutor(max_workers=2) as executor:
             results = list(executor.map(register, [first, second]))
 
-        assert sorted(results) == [201, 400]
+        assert sorted(results) == [201, expected_status]
 
         with session_factory() as db:
             assert db.query(PetrolPump).count() == 2

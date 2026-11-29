@@ -22,3 +22,6 @@ backend/uploads/
 # OS specific files
 .DS_Store
 Thumbs.db
+
+*.zip
+*.bak

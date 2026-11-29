@@ -12,8 +12,9 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.database import get_db
-from app.models import Vehicle, FuelEntry
-from app.schemas.vehicle import VehicleResponse, VehicleCreate
+from app.core.mileage import get_previous_valid_odometer
+from app.models import Vehicle
+from app.schemas.vehicle import PreviousOdometerResponse, VehicleResponse, VehicleCreate
 from app.routes.deps import get_current_user, get_current_owner
 
 router = APIRouter()
@@ -23,18 +24,12 @@ router = APIRouter()
 def list_vehicles(db: Session = Depends(get_db), current_user = Depends(get_current_user)):
     """
     Returns all active vehicles in the fleet.
-    Calculates the latest verified odometer for each vehicle.
+    Calculates the latest non-rejected odometer for each vehicle.
     """
     vehicles = db.query(Vehicle).filter(Vehicle.is_active == True).all()  # noqa: E712
     results = []
     for v in vehicles:
-        latest_entry = (
-            db.query(FuelEntry)
-            .filter(FuelEntry.vehicle_id == v.id, FuelEntry.status != "REJECTED")
-            .order_by(FuelEntry.created_at.desc(), FuelEntry.id.desc())
-            .first()
-        )
-        latest_odo = latest_entry.current_odometer if latest_entry else v.initial_odometer
+        latest_odo = get_previous_valid_odometer(db, v)
         results.append({
             "id": v.id,
             "vehicle_number": v.vehicle_number,
@@ -45,6 +40,29 @@ def list_vehicles(db: Session = Depends(get_db), current_user = Depends(get_curr
             "created_at": v.created_at,
         })
     return results
+
+
+@router.get(
+    "/{vehicle_id}/previous-odometer",
+    response_model=PreviousOdometerResponse,
+    summary="Get Vehicle's Previous Valid Odometer",
+)
+def get_vehicle_previous_odometer(
+    vehicle_id: str,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    vehicle = (
+        db.query(Vehicle)
+        .filter(Vehicle.id == vehicle_id, Vehicle.is_active.is_(True))
+        .first()
+    )
+    if vehicle is None:
+        raise HTTPException(status_code=404, detail="Vehicle not found or inactive")
+    return {
+        "vehicle_id": vehicle.id,
+        "previous_odometer": get_previous_valid_odometer(db, vehicle),
+    }
 
 
 @router.post("/", response_model=VehicleResponse, status_code=status.HTTP_201_CREATED, summary="Add Fleet Vehicle")

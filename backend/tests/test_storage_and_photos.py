@@ -3,7 +3,7 @@ Photo Upload, Validation, Storage & Access Control Tests
 --------------------------------------------------------
 Isolated tests validating:
 1. Pillow image validation (empty, corrupted, unsupported format, >5 MB rejected; JPEG/PNG/WEBP accepted).
-2. Local storage default vs S3 storage enabled (no silent fallback to local on S3 failure).
+2. S3-only storage and no local fallback on S3 failure.
 3. Removal of public `/uploads` static mount (returns 404).
 4. Authenticated photo retrieval (`GET /api/fuel-entries/photos/{photo_id}`):
    - Unauthenticated -> 401
@@ -40,6 +40,7 @@ from app.services.storage import (
     ImageTooLargeError,
     ImageValidationError,
     StorageError,
+    _validate_s3_config,
     read_image,
     save_image,
     validate_image_bytes,
@@ -77,7 +78,7 @@ def make_upload_data(client, headers, photo_type):
 
 @pytest.fixture
 def isolated_env():
-    """Creates an isolated temp SQLite database and temp UPLOAD_DIR per test."""
+    """Creates an isolated temp SQLite database and temporary filesystem."""
     temp_dir = tempfile.TemporaryDirectory()
     db_path = os.path.join(temp_dir.name, "test_photos.db")
     upload_dir = os.path.join(temp_dir.name, "uploads")
@@ -149,17 +150,15 @@ def isolated_env():
     op2_headers = {"Authorization": f"Bearer {create_access_token(subject='op-photo-2', role='operator')}"}
     owner_headers = {"Authorization": f"Bearer {create_access_token(subject='owner-photo-1', role='owner')}"}
 
-    with patch.object(settings, "UPLOAD_DIR", upload_dir), \
-         patch.object(settings, "USE_S3", False):
-        with TestClient(app) as client:
-            yield {
-                "client": client,
-                "Session": TestingSession,
-                "upload_dir": upload_dir,
-                "op1_headers": op1_headers,
-                "op2_headers": op2_headers,
-                "owner_headers": owner_headers,
-            }
+    with TestClient(app) as client:
+        yield {
+            "client": client,
+            "Session": TestingSession,
+            "upload_dir": upload_dir,
+            "op1_headers": op1_headers,
+            "op2_headers": op2_headers,
+            "owner_headers": owner_headers,
+        }
 
     app.dependency_overrides.pop(get_db, None)
     Base.metadata.drop_all(bind=engine)
@@ -198,20 +197,19 @@ class TestImageValidationUnit:
 
 
 class TestStorageBackendBehavior:
-    def test_local_storage_default(self, isolated_env):
+    def test_storage_always_uses_private_s3(self, isolated_env):
         img = make_image_bytes("JPEG")
-        res = save_image(img, "local_test.jpg", "image/jpeg")
-        assert res["storage_type"] == "local"
-        assert res["storage_reference"] == "local_test.jpg"
-        assert os.path.isfile(os.path.join(isolated_env["upload_dir"], "local_test.jpg"))
-        assert read_image("local_test.jpg", "local") == img
+        res = save_image(img, "s3_test.jpg", "image/jpeg")
+        assert res["storage_type"] == "s3"
+        assert res["storage_reference"] == "fuel-photos/s3_test.jpg"
+        assert read_image(res["storage_reference"], "s3") == img
+        assert not os.path.exists(os.path.join(isolated_env["upload_dir"], "s3_test.jpg"))
 
-    def test_s3_enabled_failure_does_not_fallback_to_local(self, isolated_env):
+    def test_s3_failure_does_not_fallback_to_local(self, isolated_env):
         mock_s3 = MagicMock()
         mock_s3.put_object.side_effect = RuntimeError("S3 unavailable")
 
-        with patch.object(settings, "USE_S3", True), \
-             patch.object(settings, "AWS_ACCESS_KEY_ID", "test-key"), \
+        with patch.object(settings, "AWS_ACCESS_KEY_ID", "test-key"), \
              patch.object(settings, "AWS_SECRET_ACCESS_KEY", "test-secret"), \
              patch.object(settings, "S3_BUCKET_NAME", "test-bucket"), \
              patch("app.services.storage.get_s3_client", return_value=mock_s3):
@@ -221,12 +219,10 @@ class TestStorageBackendBehavior:
         # Confirm nothing was written to local disk
         assert not os.path.exists(os.path.join(isolated_env["upload_dir"], "no_fallback.jpg"))
 
-    def test_s3_enabled_missing_credentials_raises_storage_error(self, isolated_env):
-        with patch.object(settings, "USE_S3", True), \
-             patch.object(settings, "AWS_ACCESS_KEY_ID", ""), \
-             patch.object(settings, "AWS_SECRET_ACCESS_KEY", ""):
-            with pytest.raises(StorageError, match="missing required settings"):
-                save_image(make_image_bytes("JPEG"), "missing_creds.jpg", "image/jpeg")
+    def test_missing_bucket_raises_storage_error(self, isolated_env):
+        with patch.object(settings, "S3_BUCKET_NAME", ""):
+            with pytest.raises(StorageError, match="S3_BUCKET_NAME"):
+                _validate_s3_config()
 
     def test_s3_upload_and_read_success(self, isolated_env):
         img = make_image_bytes("PNG")
@@ -235,18 +231,21 @@ class TestStorageBackendBehavior:
         mock_s3 = MagicMock()
         mock_s3.get_object.return_value = {"Body": mock_body}
 
-        with patch.object(settings, "USE_S3", True), \
-             patch.object(settings, "AWS_ACCESS_KEY_ID", "test-key"), \
+        with patch.object(settings, "AWS_ACCESS_KEY_ID", "test-key"), \
              patch.object(settings, "AWS_SECRET_ACCESS_KEY", "test-secret"), \
              patch.object(settings, "S3_BUCKET_NAME", "test-bucket"), \
              patch("app.services.storage.get_s3_client", return_value=mock_s3):
             saved = save_image(img, "s3_plate.png", "image/png")
             assert saved["storage_type"] == "s3"
-            assert saved["storage_reference"] == "uploads/s3_plate.png"
+            assert saved["storage_reference"] == "fuel-photos/s3_plate.png"
             fetched = read_image(saved["storage_reference"], "s3")
             assert fetched == img
             mock_s3.put_object.assert_called_once()
             mock_s3.get_object.assert_called_once()
+
+    def test_legacy_local_photo_is_never_read(self):
+        with pytest.raises(StorageError, match="must be migrated"):
+            read_image("legacy.jpg", "local")
 
 
 class TestPhotoUploadAndRetrievalAPI:
@@ -352,19 +351,18 @@ class TestPhotoUploadAndRetrievalAPI:
         # Uploader operator -> 200
         op1_res = client.get(photo_url, headers=isolated_env["op1_headers"])
         assert op1_res.status_code == 200
-        assert op1_res.content == img_bytes
-        assert op1_res.headers["content-type"].startswith("image/png")
+        assert op1_res.json()["url"].startswith("https://private-s3.test/")
 
         # Owner -> 200
         owner_res = client.get(photo_url, headers=isolated_env["owner_headers"])
         assert owner_res.status_code == 200
-        assert owner_res.content == img_bytes
+        assert owner_res.json()["url"].startswith("https://private-s3.test/")
 
 
 class TestFuelEntryPhotoValidationAndConcurrency:
     def _upload_three(self, client, headers):
         uploaded = {}
-        for ptype in ("PLATE", "ODOMETER", "RECEIPT"):
+        for ptype in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"):
             res = client.post(
                 "/api/fuel-entries/upload-photo",
                 data=make_upload_data(client, headers, ptype),
@@ -403,6 +401,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
                 "photos": [
                     {"photo_type": "PLATE", "photo_url": "/uploads/fake1.jpg"},
                     {"photo_type": "ODOMETER", "photo_url": "/uploads/fake2.jpg"},
+                    {"photo_type": "PUMP_DISPLAY", "photo_url": "/uploads/fake4.jpg"},
                     {"photo_type": "RECEIPT", "photo_url": "/uploads/fake3.jpg"},
                 ],
             },
@@ -418,6 +417,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
                 "photos": [
                     {"photo_type": "PLATE", "photo_url": f"/api/fuel-entries/photos/{uuid.uuid4()}"},
                     {"photo_type": "ODOMETER", "photo_url": op1_photos["ODOMETER"]["photo_url"]},
+                    {"photo_type": "PUMP_DISPLAY", "photo_url": op1_photos["PUMP_DISPLAY"]["photo_url"]},
                     {"photo_type": "RECEIPT", "photo_url": op1_photos["RECEIPT"]["photo_url"]},
                 ],
             },
@@ -433,6 +433,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
                 "photos": [
                     {"photo_type": "PLATE", "photo_url": op2_photos["PLATE"]["photo_url"]},
                     {"photo_type": "ODOMETER", "photo_url": op1_photos["ODOMETER"]["photo_url"]},
+                    {"photo_type": "PUMP_DISPLAY", "photo_url": op1_photos["PUMP_DISPLAY"]["photo_url"]},
                     {"photo_type": "RECEIPT", "photo_url": op1_photos["RECEIPT"]["photo_url"]},
                 ],
             },
@@ -448,6 +449,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
                 "photos": [
                     {"photo_type": "PLATE", "photo_url": op1_photos["ODOMETER"]["photo_url"]},
                     {"photo_type": "ODOMETER", "photo_url": op1_photos["PLATE"]["photo_url"]},
+                    {"photo_type": "PUMP_DISPLAY", "photo_url": op1_photos["PUMP_DISPLAY"]["photo_url"]},
                     {"photo_type": "RECEIPT", "photo_url": op1_photos["RECEIPT"]["photo_url"]},
                 ],
             },
@@ -461,6 +463,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
             "photos": [
                 {"photo_type": "PLATE", "photo_url": op1_photos["PLATE"]["photo_url"]},
                 {"photo_type": "ODOMETER", "photo_url": op1_photos["ODOMETER"]["photo_url"]},
+                {"photo_type": "PUMP_DISPLAY", "photo_url": op1_photos["PUMP_DISPLAY"]["photo_url"]},
                 {"photo_type": "RECEIPT", "photo_url": op1_photos["RECEIPT"]["photo_url"]},
             ],
         }
@@ -471,7 +474,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
 
         # Confirm DB tracks is_used=True
         with isolated_env["Session"]() as db:
-            for ptype in ("PLATE", "ODOMETER", "RECEIPT"):
+            for ptype in ("PLATE", "ODOMETER", "PUMP_DISPLAY", "RECEIPT"):
                 row = db.query(UploadedPhoto).filter(UploadedPhoto.id == op1_photos[ptype]["photo_id"]).first()
                 assert row.is_used is True
                 assert row.fuel_entry_id == entry_data["id"]
@@ -509,6 +512,7 @@ class TestFuelEntryPhotoValidationAndConcurrency:
                     "photos": [
                         {"photo_type": "PLATE", "photo_url": op1_photos["PLATE"]["photo_url"]},
                         {"photo_type": "ODOMETER", "photo_url": op1_photos["ODOMETER"]["photo_url"]},
+                        {"photo_type": "PUMP_DISPLAY", "photo_url": op1_photos["PUMP_DISPLAY"]["photo_url"]},
                         {"photo_type": "RECEIPT", "photo_url": op1_photos["RECEIPT"]["photo_url"]},
                     ],
                 },
@@ -525,4 +529,4 @@ class TestFuelEntryPhotoValidationAndConcurrency:
 
         with isolated_env["Session"]() as db:
             assert db.query(FuelEntry).count() == 1
-            assert db.query(EntryPhoto).count() == 3
+            assert db.query(EntryPhoto).count() == 4

@@ -8,6 +8,7 @@ Keeps sensitive keys, database URLs, and environment variables centralized and s
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Base directory for backend (resolves where the .env file is located)
@@ -37,19 +38,27 @@ class Settings(BaseSettings):
     )
 
     # Photo uploads & validation
-    UPLOAD_DIR: str = os.getenv("UPLOAD_DIR", "./uploads")
     MAX_IMAGE_SIZE_BYTES: int = int(os.getenv("MAX_IMAGE_SIZE_BYTES", str(5 * 1024 * 1024)))
 
     # Geofencing configurations
     DEFAULT_GEOFENCE_RADIUS_METERS: float = float(os.getenv("DEFAULT_GEOFENCE_RADIUS_METERS", "100.0"))
     MAX_ALLOWED_GPS_ACCURACY_METERS: float = float(os.getenv("MAX_ALLOWED_GPS_ACCURACY_METERS", "50.0"))
+    PETROL_PUMP_DUPLICATE_DISTANCE_METERS: float = Field(
+        default=float(os.getenv("PETROL_PUMP_DUPLICATE_DISTANCE_METERS", "20.0")),
+        gt=0,
+    )
 
     # AWS S3 Storage
-    USE_S3: bool = os.getenv("USE_S3", "false").lower() in ("true", "1", "yes")
     AWS_ACCESS_KEY_ID: str = os.getenv("AWS_ACCESS_KEY_ID", "")
     AWS_SECRET_ACCESS_KEY: str = os.getenv("AWS_SECRET_ACCESS_KEY", "")
     AWS_REGION: str = os.getenv("AWS_REGION", "ap-southeast-2")
-    S3_BUCKET_NAME: str = os.getenv("S3_BUCKET_NAME", "transporter-fleet-fuel-bucket")
+    S3_BUCKET_NAME: str = os.getenv("S3_BUCKET_NAME", "")
+
+    # Nominatim public service policy requires an identifiable User-Agent.
+    NOMINATIM_USER_AGENT: str = Field(
+        default=os.getenv("NOMINATIM_USER_AGENT", "VehicleManagement/1.0"),
+        min_length=1,
+    )
 
     model_config = SettingsConfigDict(
         env_file=str(ENV_PATH),
